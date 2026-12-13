@@ -1,0 +1,121 @@
+name: ci
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  qualite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # La configuration omet les cas ANO connus pour mesurer la version fournie.
+      - run: npx vitest run --config vitest.coverage.config.ts --coverage --coverage.thresholds.lines=60 --coverage.thresholds.branches=50
+      - run: npx vitest run --config vitest.securite.config.ts
+      - run: npx vitest run --config vitest.contrat.config.ts
+      - run: npm run test:mutation
+      - run: npm run build
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Lancer l'application
+        run: |
+          TEST_MODE=1 JWT_SECRET=secret-de-test-tres-long-0123456789abcdef npm run dev > /tmp/bendskin-next.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://localhost:3000/ > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat /tmp/bendskin-next.log
+          exit 1
+      - run: npm run test:e2e
+
+  integration-mongodb:
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Lancer l'application avec MongoDB
+        env:
+          MONGODB_URI: mongodb://localhost:27017/bendskin_ci
+          TEST_MODE: '1'
+          JWT_SECRET: secret-de-test-tres-long-0123456789abcdef
+          PASSERELLE_TIMEOUT_MS: '200'
+        run: |
+          MONGODB_URI="$MONGODB_URI" TEST_MODE="$TEST_MODE" JWT_SECRET="$JWT_SECRET" PASSERELLE_TIMEOUT_MS="$PASSERELLE_TIMEOUT_MS" npm run dev > /tmp/bendskin-next.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://localhost:3000/ > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat /tmp/bendskin-next.log
+          exit 1
+      - run: npx vitest run --config vitest.integration.config.ts
+
+  securite:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Analyse TypeScript avec ESLint et typescript-eslint
+        run: npx --yes --package=eslint@9.17.0 --package=typescript-eslint@8.19.1 eslint tests/securite
+      - name: Analyse statique Semgrep
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: tests/securite/semgrep.yml
+      - name: Audit des dépendances npm
+        run: npm audit --audit-level=high
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+  anomalies-connues:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Exécuter les tests qui doivent révéler les défauts de cette version
+        continue-on-error: true
+        run: npm test
+      - name: Exécuter les anomalies de sécurité connues
+        continue-on-error: true
+        run: npx vitest run --config vitest.securite.config.ts --testNamePattern=ANO-

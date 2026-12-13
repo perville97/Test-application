@@ -1,0 +1,439 @@
+===========================================================================
+RAPPORT DETAILLE - LOT 4 : TESTS D'API, INTEGRATION ET CONTRAT
+Projet BendSkin Go - INF563
+Groupe : Gael, Daniel, Perville
+(version 2, apres revue du mentor)
+===========================================================================
+
+
+1. OBJECTIF DU LOT 4
+--------------------
+Le lot 4 demande de tester toutes les routes de l'API (statuts, contenu
+des reponses, droits d'acces), de faire un parcours complet contre le
+vrai serveur avec MongoDB, et d'ecrire un test de contrat Pact du cote
+d'une future application mobile.
+
+Le lot se decoupe en trois etapes :
+  A. Tests d'API en processus avec tests/helpers/api.ts
+  B. Parcours complet avec la vraie base MongoDB
+  C. Test de contrat Pact (consommateur app-mobile)
+
+Contrainte fondamentale : aucune modification de src/. Les tests sont
+dans tests/api/, tests/integration/ et tests/contrat/.
+
+
+2. ETAPE A : TESTS D'API EN PROCESSUS
+-------------------------------------
+Outillage : tests/helpers/api.ts appelle les gestionnaires de routes
+Next.js en processus, sans serveur, avec le depot en memoire. Chaque
+test remet les donnees a zero (reinitialiser dans beforeEach).
+
+Les six choses verifiees par test (grille de la seance 12) :
+  1. le statut HTTP exact (pas seulement "pas 500")
+  2. le corps de la reponse (champs, types, valeurs)
+  3. les en-tetes utiles (Content-Type)
+  4. les effets de bord (GET apres POST)
+  5. les erreurs et autorisations (400, 401, 403, 404, 409)
+  6. la forme de la reponse promise (contrat)
+
+Fichiers crees et comptage exact (verifie par Vitest) :
+
+  auth.api.test.ts (18 tests : 15 passent, 3 echouent)
+    POST /api/auth/inscription : 201, 400 (nom, telephone, mot de
+      passe), 409 (telephone deja utilise par passager et chauffeur)
+    POST /api/auth/connexion : 200 {token, role, id}, 401 (mauvais mot
+      de passe, telephone inconnu), 400 (champs absents)
+    Jeton JWT (risque R9) : 401 absent/invalide, 403 mauvais role,
+      ANO-JWT-EXP : absence de claim exp (EF-AUT-04), verifie par
+      l'instant d'emission + 7200 s (tolerance 5 s, sans supposer
+      l'existence d'un claim iat), ANO-JWT-SECRET : un jeton forge
+      signe avec le secret 'bendskin' du code doit etre refuse (401)
+    ANO-CONF : mot de passe en clair dans le journal (ENF-CONF-01)
+
+  chauffeurs.api.test.ts (15 tests : 14 passent, 1 echoue)
+    POST /api/chauffeurs : 201, 400 champ par champ, G1 tous champs
+      invalides, 409 telephone en double
+    G2 EF-CHF-11 : etat initial du chauffeur cree
+    GET /api/chauffeurs/:id : 200 public, 404 inexistant
+    ANO-DN-I1 : age de 20 ans accepte (defaut ageRevolu, EF-CHF-06)
+
+  estimations.api.test.ts (16 tests : 14 passent, 2 echouent)
+    Cas nominaux sur un meridien : 800 m -> 500 FCFA,
+      2600 m -> 600 FCFA, 0 m -> 500, symetrie, corps complet
+    ANO-TAR-04 : attente 240 s -> 625 attendu, 6525 recu (EF-TAR-04)
+    ANO-H5 : nuit a 22 h Douala -> 800 attendu, 600 recu (ENF-HOR-01)
+    422 hors zone, 400 coordonnees et attente invalides (INV-1 a
+      INV-7), 200 accessible sans jeton
+
+  courses.api.test.ts (35 tests : 32 passent, 3 echouent)
+    POST /api/courses : 201, 401, 403 (chauffeur, admin)
+    R3 : depart texte / absent, arrivee null -> 400 (risque R3)
+    GET /api/courses/:id : 200 passager/admin, 404, ANO-SEC-01
+      (autre passager lit la course, ENF-SEC-01)
+    Attribution : SEL-4, ANO-ATT-01 (chauffeur nouveau attribue a
+      environ 1175 km, EF-ATT-01), 403 autre passager, 401 sans jeton
+    Transitions interdites : 409 avec l'acteur AUTORISE
+    Sequences : S1 nominal (commission 90 pour 600), S4, S7, S8
+    Annulation : ANN-1, ANN-2, ANN-5, ANO-ANN-R4 (ARRIVEE -> 300),
+      ANN-9, ANN-15, GAR-2 (operateur invalide -> 400)
+    GAR-1 : trace de 0 ou 1 point -> 4xx, course reste EN_COURS
+    ANN-11 : trois annulations du meme chauffeur -> suspendu
+      (redevient disponible apres les 2 premieres, plus apres la 3e)
+    403 : chauffeur non assigne sur arriver, demarrer, terminer
+
+  paiement.api.test.ts (6 tests : 4 passent, 2 echouent)
+    S1 : paiement OK (PAYEE, commission 90 pour 600, debit,
+      chauffeur redevient disponible)
+    S1b : cas limite d'arrondi du cahier : trace 2080 m -> montant
+      525 -> commission 79 (15 % de 525 = 78,75, demi arrondi au
+      superieur). Ce test DEMONTRE que la commission est correcte.
+    S2 : refus operateur 502 + retour TERMINEE + ECHEC + aucun
+      debit, puis repaiement possible
+    S3 ANO-PAI-DELAI : mode 'delai' (la passerelle attend
+      timeout x 2, depasse donc toujours) -> 200 au lieu de 504,
+      le paiement reussit malgre le timeout (EF-PAI-06)
+    ANO-PAI-DOUBLE : deux paiements simultanes -> deux 200, aucun
+      409 (EF-PAI-03, passage a PAIEMENT_EN_COURS non atomique)
+
+  admin.api.test.ts (13 tests : 13 passent)
+    GET /api/admin/courses : 200, filtre statut, filtre nom
+      (insensible a la casse, accents conserves), 400 q > 50,
+      401, 403 passager et chauffeur
+    GET /api/admin/stats : 200, valeurs exactes de la demo, invariant
+      comptable revenusNets + commissions = CA, 401, 403
+
+  estimation.api.test.ts (2 tests, fourni avec le projet)
+
+  TOTAL etape A : 105 tests (103 ecrits par nous + 2 fournis),
+  94 passent, 11 echouent (defauts).
+
+
+3. ETAPE B : PARCOURS COMPLET AVEC MONGODB
+------------------------------------------
+Fichier : tests/integration/parcours.mongo.test.ts (13 etapes)
+Commande : npx vitest run --config vitest.integration.config.ts
+
+Preconditions :
+  1. MongoDB par Docker (conteneur mongo-bendskin, port 27017)
+  2. .env.local : MONGODB_URI=mongodb://localhost:27017, TEST_MODE=1
+  3. npm run dev (vrai serveur sur http://localhost:3000)
+
+Les tests appellent le VRAI serveur avec fetch. Le but est de verifier
+que les pieces s'assemblent : API, services, vraie base, passerelle.
+
+Les 13 etapes (toutes passees) :
+   1.  inscription d'un chauffeur (201)
+   2.  inscription d'un passager (201)
+   3.  connexion du passager (200, token, role)
+   4.  estimation (200 : 3250 m avec detour x1,25, 675 FCFA)
+   5.  creation de la course (201, DEMANDEE)
+   6.  attribution (200, ACCEPTEE, chauffeur de demo chf-1)
+   7.  arrivee (ARRIVEE)
+   8.  demarrage (EN_COURS)
+   9.  fin avec trace GPS de 2600 m (TERMINEE, 600 FCFA)
+  10.  paiement MTN (PAYEE, commission 90, un debit de 600)
+  11.  notation (note 5)
+  12.  lecture du profil du chauffeur (commentaire visible)
+  13.  relecture de la course (PAYEE, note 5)
+
+Points d'oracle :
+  - l'ESTIMATION multiplie la distance par 1,25 (detour) : 2600 m
+    bruts -> 3250 m estimes -> 675 FCFA
+  - la DISTANCE FACTUREE en fin de course est la longueur de la
+    trace SANS detour : 2600 m -> 600 FCFA
+  - l'attribution de l'etape 6 ne depend PAS du defaut ATT-01 : le
+    depart est la position exacte de chf-1, qui est eligible et le
+    plus proche sur une version corrigee comme sur la version
+    defautueuse (verifie : chf-1 a 0 m, chf-3 a environ 7,5 km).
+
+Resultat : 13/13 avec le serveur. Sans serveur : 13 skips propres.
+
+
+4. ETAPE C : CONTRAT PACT
+--------------------------
+Fichier : tests/contrat/contrat.test.ts (2 tests)
+Commande : npx vitest run --config vitest.contrat.config.ts
+
+Principe : le consommateur (future app mobile, consumer 'app-mobile')
+decrit ce qu'il attend du fournisseur (provider 'bendskin-api').
+On fixe les TYPES (integer, boolean, string), pas les valeurs.
+
+Deux interactions :
+  1. POST /api/estimations -> 200 : distanceM entier, montant entier
+     (multiple de 25), detail { tranches entier, minutesAttente
+     entier, nuit booleen }
+  2. GET /api/courses/:id, given "une course payee et notee existe"
+     (les champs commission et note n'existent que pour une course
+     payee et notee) -> 200 : id string, etat string, noms string,
+     depart/arrivee {lat, lon}, distanceM/montant/commission/note
+     entiers
+
+Le contrat JSON genere : pacts/app-mobile-bendskin-api.json
+
+Outillage : @pact-foundation/pact ajoute en devDependency (paquet
+npm, pas de modification de src/).
+
+
+5. PROTECTION CONTRE LES FAUX POSITIFS A L'EVALUATION
+-------------------------------------------------------
+L'enonce dit que l'evaluation lance les tests Vitest du dossier
+tests/ sur la version corrigee. Les tests d'integration (serveur +
+MongoDB) et de contrat (binaire natif Pact) echoueraient sans leur
+environnement, ce qui compte comme faux positif (-0,5 point chacun).
+
+Solution retenue : chaque suite detecte elle-meme son environnement
+dans beforeAll et saute proprement (ctx.skip) s'il manque :
+
+  - parcours.mongo.test.ts : ping POST /api/estimations sur
+    localhost:3000 ; si le serveur ne repond pas, beforeAll appelle
+    ctx.skip() -> les 13 tests sont "skipped", pas "failed"
+  - contrat.test.ts : import dynamique de @pact-foundation/pact ;
+    si le paquet ou son binaire manque, ctx.skip()
+
+Verifie en pratique :
+  - serveur arrete  -> 13 skipped, exit code 1 mais 0 failed
+  - serveur actif   -> 13 passed
+  - pact installe   -> 2 passed
+
+Les tentatives precedentes (variable RUN_INTEGRATION dans la config,
+setupFiles, globalSetup) ont echoue : l'environment d'un worker Vitest
+ne voit pas les variables definies apres son lancement. La detection
+dans beforeAll est le seul mecanisme fiable.
+
+La config principale (vitest.config.ts) n'inclut de toute facon que
+tests/unit et tests/api : npm test ne lance ni l'integration ni le
+contrat.
+
+
+6. ORACLES ET TOLERANCES
+--------------------------
+  Famille A : statuts HTTP, etats, booleens
+    Oracle : valeur exacte du cahier. Tolerance 0.
+
+  Famille B : montants FCFA, distances
+    Oracle : calcul a la main depuis le cahier, avec des traces de
+    longueur exacte fabriquees sur un meridien :
+      2600 m = delta latitude de 0,023383 degres -> montant 600
+      2080 m = delta latitude de 0,018705 degres -> montant 525
+    Tolerance : 0 FCFA.
+
+  Famille D : heures, fuseau
+    Oracle : heure de Douala (UTC+1), horloge pilotee par X-Test-Now.
+    Tolerance 0.
+
+Horloge de reference : D0 = 2026-11-23T12:00:00Z (13 h a Douala, jour).
+
+
+7. OUTILS UTILISES
+-------------------
+  Vitest v3.2.7 - trois configs distinctes :
+    vitest.config.ts             : tests/unit + tests/api (npm test)
+    vitest.integration.config.ts : tests/integration (vrai serveur)
+    vitest.contrat.config.ts    : tests/contrat (mock Pact)
+
+  tests/helpers/api.ts - client d'API en processus fourni avec le projet
+
+  fetch (Node 22) - client HTTP pour l'etape B contre localhost:3000
+
+  @pact-foundation/pact - test de contrat, mock server integre
+
+  Docker Desktop - conteneur mongo:7.0 (mongo-bendskin) sur le port 27017
+
+  X-Test-Now - en-tete horloge de test (delais d'annulation, annee moto)
+
+  jose (deja dans le projet) - pour forger le jeton piege du test
+  ANO-JWT-SECRET
+
+
+8. DEFAUTS DETECTES PAR LES TESTS D'API (11 echecs)
+----------------------------------------------------
+
+NOUVEAUX DEFAUTS (6) - non vus au lot 3 :
+
+  1. ANO-JWT-EXP - EF-AUT-04 - src/infra/auth.ts
+     Le jeton emis n'a AUCUN claim exp : il n'expire jamais.
+     Le cahier exige une validite de 2 heures.
+     Test : instant d'emission note, exp attendu a instant + 7200 s
+     (+/- 5 s). Le payload decode n'a pas de exp.
+
+  2. ANO-JWT-SECRET - ENF-SEC-02 - src/infra/auth.ts
+     Le secret de signature est code en dur ('bendskin') au lieu de
+     venir de JWT_SECRET.
+     Test : un jeton forge signe avec 'bendskin' (sub d'un passager
+     de demo, role passager, exp 2h) est ACCEPTE par l'API (201) au
+     lieu d'etre refuse (401). Sur une version corrigee (secret =
+     JWT_SECRET de l'environnement), ce jeton sera refuse.
+
+  3. ANO-CONF - ENF-CONF-01 - src/services/services.ts (connecter)
+     Le mot de passe en clair est journalise :
+     journaliser('connexion', { id, telephone, motDePasse }).
+     Loi 2024/017. Verifie via GET /api/test/journal.
+
+  4. ANO-SEC-01 - ENF-SEC-01 - src/services/services.ts (lireCourse)
+     Un autre passager connecte peut lire la course d'un autre
+     (200 au lieu de 403) : lireCourse ne verifie pas le
+     proprietaire (EF-CYC-02).
+
+  5. ANO-PAI-DELAI - EF-PAI-06 - src/services/services.ts (payer)
+     Passerelle en mode 'delai' : le paiement REUSSIT (200) au lieu
+     de renvoyer 504. Le catch du DelaiDepasseError ne renvoie pas
+     504 et laisse le code continuer : la course passe a PAYEE et
+     les ecritures sont enregistrees alors que l'operateur n'a
+     pas confirme le debit.
+
+  6. ANO-PAI-DOUBLE - EF-PAI-03 - src/services/services.ts (payer)
+     Deux paiements simultanes : les deux aboutissent (200, 200)
+     au lieu d'un seul (200, 409). Le passage TERMINEE ->
+     PAIEMENT_EN_COURS se fait par majCourse sans condition
+     d'etat : pas atomique, le passager peut etre debite deux fois.
+
+RECONFIRMES DU LOT 3 (5) :
+
+  7. ANO-DN-I1 - EF-CHF-06 - ageRevolu
+     Ne le 24/11/2005 accepte le 23/11/2026 (pas encore 21 ans).
+
+  8. ANO-ATT-01 - EF-ATT-01 - estEligible
+     Condition mal parenthesee : un chauffeur nouveau (chf-3,
+     position Douala) est attribue pour un depart a (0, 0), soit
+     environ 1175 km (4 degres de latitude ~ 450 km, 9,8 degres de
+     longitude ~ 1080 km). L'attribution reussit (200) au lieu de
+     409. C'est le meme defaut que le lot 3 (ELI-3, ELI-L2, T4),
+     confirme au niveau API.
+
+  9. ANO-ANN-R4 - F6 regle R4 - decisionAnnulation
+     Annulation passager en ARRIVEE : 0 ou 200 FCFA au lieu de 300.
+
+  10. ANO-TAR-04 - EF-TAR-04 - minutesAttente
+      Attente 240 s : 6525 FCFA au lieu de 625 (secondes/minutes
+      melanges).
+
+  11. ANO-H5 - ENF-HOR-01 - heureLocale
+      22 h a Douala (21 h UTC) : tarif jour au lieu de nuit
+      (600 au lieu de 800 FCFA).
+
+
+9. FAUX POSITIFS ELIMINES PENDANT LE TRAVAIL
+--------------------------------------------
+Trois oracles faux ont ete detectes et corriges :
+
+  1. Commission (le plus important)
+     Mes premiers tests attendaient commission(600) = 90 avec une
+     trace de 2080 m : montant reel 525, commission 79 - ce qui est
+     CORRECT (floor(15 % + 0,5) = arrondi demi-superieur du cahier).
+     Corrige avec une trace de 2600 m (montant 600, commission 90).
+     Le cas 2080 m est maintenant garde comme VRAI test (S1b) :
+     c'est le cas limite d'arrondi du cahier (78,75 -> 79).
+
+  2. Recherche admin "aicha" sans accent
+     Le cahier exige l'insensibilite a la casse, pas aux accents.
+     Corrige avec "AICHA" (accent conserve).
+
+  3. Transitions 409 et acteur
+     Un test de transition 409 doit utiliser l'acteur AUTORISE,
+     sinon le refus vient des droits (403) et non de l'etat.
+
+  Lecon : un test qui echoue n'est pas automatiquement un defaut.
+  Avant de prefixer ANO-, on verifie l'oracle contre le cahier et
+  on recalcule la valeur attendue a la main.
+
+
+10. PROBLEMES RENCONTRES ET SOLUTIONS
+--------------------------------------
+
+  Probleme 1 : installation de @pact-foundation/pact
+  Tarball pact-core-windows-x64 corrompu deux fois. Solution :
+  npm cache clean --force, suppression des dossiers partiels,
+  reinstallation complete.
+
+  Probleme 2 : GET avec un corps (etape 13)
+  Le jeton avait ete passe en position du corps. Solution :
+  req('GET', url, undefined, jeton).
+
+  Probleme 3 : estimation et detour
+  Premier oracle faux (2600 m / 600) : l'estimation applique le
+  coefficient 1,25. Oracle corrige : 3250 m / 675 FCFA.
+
+  Probleme 4 : horloge et expiration JWT
+  X-Test-Now pilote le serveur mais pas la verification
+  cryptographique du JWT (jose utilise l'heure reelle). Premiere
+  methode (exp - iat = 7200) fragile : une version correcte peut
+  omettre iat. Methode retenue : instant avant connexion, exp
+  attendu a instant + 7200 s (+/- 5 s).
+
+  Probleme 5 : activer les tests conditionnels
+  Les variables d'environnement definies dans la config, le
+  setupFiles ou le globalSetup n'atteignent pas le worker au moment
+  de l'evaluation de describe.skipIf. Solution finale : detection
+  de l'environnement dans beforeAll avec ctx.skip().
+
+
+11. RESUME CHIFFRE
+-------------------
+  Fichiers crees etape A      : 6 (tests/api/) + 1 exemple fourni
+  Fichiers crees etape B     : 1 (tests/integration/)
+  Fichiers crees etape C     : 1 (tests/contrat/)
+  Configs Vitest             : 2 nouvelles (integration, contrat)
+
+  Tests d'API (etape A)      : 105 (103 a nous + 2 fournis)
+    passent                  : 94
+    echouent (defauts)       : 11
+  Tests d'integration        : 13 (13 passent avec serveur,
+                                  13 skips sans serveur)
+  Tests de contrat           : 2 (2 passent)
+
+  Defauts demontres par l'etape A : 11
+    nouveaux (non vus lot 3)      : 6 (JWT-EXP, JWT-SECRET, CONF,
+                                      SEC-01, PAI-DELAI, PAI-DOUBLE)
+    reconfirms du lot 3           : 5 (DN-I1, ATT-01, ANN-R4,
+                                      TAR-04, H5)
+
+  Faux positifs elimines     : 3
+
+  Suite normale (npm test)  : 352 tests (249 unit + 103 api)
+    passent                  : 312
+    echouent (defauts 3+4)  : 40 (29 lot 3 + 11 lot 4)
+
+  Contrat Pact genere        : pacts/app-mobile-bendskin-api.json
+
+
+12. COMMANDES
+-------------
+  Suite normale (unit + api) :
+    npm test
+
+  Tests d'API seuls :
+    npx vitest run tests/api
+
+  Integration (prevoir serveur + MongoDB) :
+    npx vitest run --config vitest.integration.config.ts
+    (sans serveur : les tests se sautent proprement)
+
+  Contrat Pact :
+    npx vitest run --config vitest.contrat.config.ts
+    (sans binaire Pact : les tests se sautent proprement)
+
+  Couverture (sans tests en echec, cf. lot 3) :
+    npx vitest run --config vitest.coverage.config.ts --coverage
+
+  Mutation (sans tests en echec, cf. lot 3) :
+    npx stryker run stryker.no-ano.config.mjs
+
+
+13. CONCLUSION
+--------------
+L'etape A couvre toutes les routes du cahier avec la grille complete.
+L'etape B prouve que l'application s'assemble de bout en bout avec
+MongoDB, de l'inscription a la note. L'etape C fixe le contrat d'une
+future app mobile.
+
+Six defauts nouveaux sont demontres au niveau API, dont trois graves
+pour l'argent (double debit, paiement reussi apres timeout) et la
+securite (jeton sans expiration, secret en dur, mot de passe
+journalise, lecture des courses d'autrui).
+
+Les tests d'integration et de contrat se sautent proprement sans
+leur environnement : aucun faux positif a l'evaluation.
+
+L'episode de la commission reste la lecon principale : on verifie
+toujours l'oracle a la main avant de crier au defaut - et le cas
+limite decouvert en route (525 -> 79) est devenu un vrai test.

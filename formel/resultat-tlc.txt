@@ -1,0 +1,16 @@
+Vérification TLC — cycle de vie et paiement
+============================================
+
+Spécification : CoursePaiement.tla
+Configuration : CoursePaiement.cfg
+Outil : TLC 2.19 (08 August 2024), Java 17.0.17
+Commande : java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -config CoursePaiement.cfg CoursePaiement.tla
+
+Résultat : vérification terminée sans erreur.
+États générés : 71
+États distincts : 42
+Profondeur maximale : 9
+Propriétés contrôlées : PasDeDoubleDebit, AnnuleeNeDemarreJamais, PaiementTermine.
+Détection des interblocages TLC : désactivée, car ANNULEE et PAYEE sont des états finaux prévus.
+
+TLC a vérifié l'espace d'états fini défini par ce modèle et les hypothèses de Spec. Cela ne prouve pas l'implémentation distribuée ni les états persistés MongoDB.

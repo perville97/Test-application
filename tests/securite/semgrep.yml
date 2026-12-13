@@ -1,0 +1,24 @@
+rules:
+  - id: hardcoded-jwt-secret
+    message: Le secret JWT doit provenir de l'environnement, jamais d'une constante.
+    severity: ERROR
+    languages: [typescript, javascript]
+    paths:
+      include: [src/**]
+    pattern-either:
+      - pattern: new TextEncoder().encode('bendskin')
+      - pattern: new TextEncoder().encode("bendskin")
+  - id: dangerous-html-rendering
+    message: Eviter dangerouslySetInnerHTML pour du contenu utilisateur.
+    severity: ERROR
+    languages: [typescript, javascript]
+    paths:
+      include: [src/**]
+    pattern: dangerouslySetInnerHTML={...}
+  - id: eval-user-input
+    message: eval peut interpreter une entree comme du code.
+    severity: ERROR
+    languages: [typescript, javascript]
+    paths:
+      include: [src/**]
+    pattern: eval(...)
